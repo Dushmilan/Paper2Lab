@@ -1,0 +1,146 @@
+# API — Paper2Lab REST Contracts
+
+**Version:** 1.0
+**Status:** Approved for implementation
+**Parents:** `docs/PRD.md` §10, `docs/DATABASE.md`, `docs/EVIDENCE_SCHEMA.md`
+**Base path:** `/api/v1`
+
+---
+
+## 1. Standards (apply to every route)
+
+- **Auth:** session cookie required except `POST /auth/*`. Workspace routes check `workspace_members`; non-members get `404` (never `403`, to avoid id probing).
+- **Shape:** success `{ "data": …, "meta": { "page", "per_page", "total" } }`; errors `{ "error": { "code": "string_code", "message": "human text", "details": {} } }`.
+- **Validation:** unknown enum values, missing required fields, and schema-invalid AI artifacts are `422`. AI artifacts are validated against `packages/schemas/` before any write.
+- **Pagination:** `?page=1&per_page=20` (max 100) on all list routes.
+- **Long tasks:** return `202 { "job_id": "uuid", "status": "queued" }`; poll `GET /jobs/:id`. Job payload mirrors `agent_runs` (status, stage, error, token usage).
+- **Rate limiting:** per-session throttle on search/ask routes; Groq exhaustion returns `429 { code: "llm_budget_exhausted" }` with per-model reset hints, never a generic 500.
+
+---
+
+## 2. Authentication
+
+| Method | Path | Purpose | Body / Notes |
+|---|---|---|---|
+| POST | `/auth/register` | Register | `{ email, password, display_name }` → creates user + session |
+| POST | `/auth/login` | Login | `{ email, password }` → rotates session |
+| POST | `/auth/logout` | Logout | Destroys Redis session, clears cookie |
+| GET | `/auth/me` | Current user | `{ id, email, display_name }` + daily token usage summary |
+
+---
+
+## 3. Workspaces
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/workspaces` | List own + shared workspaces |
+| POST | `/workspaces` | Create `{ title, research_domain, research_question, description?, keywords?, objectives? }` |
+| GET | `/workspaces/:id` | Details + progress counters (papers, concepts, experiments, plans) |
+| PATCH | `/workspaces/:id` | Update editable fields |
+| DELETE | `/workspaces/:id` | Owner only; cascades per `DATABASE.md` |
+
+---
+
+## 4. Research Planning
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/workspaces/:id/research-plan` | Generate plan from research question → 202 job (`research_planning` agent). Emits `research-plan-v1.0` |
+| GET | `/workspaces/:id/research-plan` | Latest approved plan |
+| PATCH | `/workspaces/:id/research-plan` | User edits queries/concepts before retrieval (required control, PRD §FR-03) |
+
+---
+
+## 5. Literature Discovery
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/workspaces/:id/literature/search` | `{ queries[], filters{year_from, year_to, venue?, method?} }` → synchronous fan-out (OpenAlex/S2/Crossref/arXiv), deduped, ranked with `relevance_explanation` and provider attribution |
+| GET | `/workspaces/:id/literature` | Saved collection (`workspace_papers` + joined `papers` + sources) |
+| POST | `/workspaces/:id/literature/add` | `{ paper_id }` or inline metadata → canonicalize + link; idempotent on `(workspace_id, paper_id)` |
+| DELETE | `/workspaces/:id/literature/:paperId` | Unlink from workspace (canonical paper survives) |
+| POST | `/workspaces/:id/literature/expand` | 202 job: citation expansion to bounded depth, new papers appended with `relationship_type: cites` |
+
+Dedup key order: DOI → normalized title + authors + year. Missing metadata is returned as absent, never synthesized.
+
+---
+
+## 6. Documents
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/workspaces/:id/documents` | Multipart PDF upload (50 MB cap, magic-byte check) **or** `{ source_url }` for OA fetch → 202 ingestion job |
+| GET | `/documents/:id` | Metadata + `processing_status` + `extraction_version` |
+| GET | `/documents/:id/status` | Lightweight poll: status + stage + error |
+| GET | `/documents/:id/content` | Extracted structure: sections, chunks with page/section, tables/figures, equations |
+
+---
+
+## 7. Paper Analysis (sync RAG, streamed)
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/papers/:id/analyze` | 202 job: overview + technical + beginner + critical + methodology passes (`paper_understanding` agent) |
+| POST | `/papers/:id/explain` | Streamed SSE: `{ question, mode: overview\|technical\|beginner\|critical\|methodology, chunk_ids? }` → answer + `evidence[]` with page/section/quotes |
+| POST | `/papers/:id/questions` | Alias for follow-up turns (keeps conversation scope server-side) |
+| GET | `/papers/:id/analysis` | Cached analysis + verification states |
+
+Every factual answer includes `evidence[]` or an explicit "no evidence found" flag; `classification` travels with each asserted span.
+
+---
+
+## 8. Knowledge Base
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/workspaces/:id/concepts` | List concepts + categories + classifications |
+| POST | `/workspaces/:id/concepts` | Create `{ name, description?, category }` (manual → provenance `manual`) |
+| PATCH | `/concepts/:id` | Edit / reclassify |
+| GET | `/workspaces/:id/knowledge-graph` | Nodes (concepts + papers) + edges with `relationship_type` + `evidence_status` |
+| POST | `/workspaces/:id/knowledge-graph/relationships` | Create edge `{ source_id, target_id, relationship_type }`; AI-suggested vs user-confirmed distinguished |
+
+---
+
+## 9. Experiments & Reproducibility
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/workspaces/:id/experiments/extract` | 202 job (`methodology` agent) → `methodology-v1.0` per paper, with `missing` slots explicit |
+| GET | `/workspaces/:id/experiments` | List with per-experiment completeness summary |
+| GET | `/experiments/:id` | Full extraction + evidence links |
+| PATCH | `/experiments/:id` | User corrections (writes `user_provided` evidence) |
+| GET | `/experiments/:id/graph` | `experiment-graph-v1.0` |
+| PUT | `/experiments/:id/graph` | Save graph (validates node/edge vocabularies; returns advisory validation issues, never rejects for incompleteness) |
+| POST | `/experiments/:id/reproducibility-plan` | 202 job (`experiment_planning` agent) → `reproducibility-plan-v1.0` |
+| GET | `/experiments/:id/reproducibility-plan` | Latest plan with per-section `status` |
+| PATCH | `/experiments/:id/reproducibility-plan` | User edits section bodies/statuses |
+| GET | `/experiments/:id/export` | `?format=markdown\|json\|yaml` — missing sections rendered as callouts |
+
+---
+
+## 10. Jobs
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/jobs/:id` | `{ job_id, agent_type, status, stage, error?, token_usage? }` — mirrors `agent_runs` |
+| POST | `/jobs/:id/cancel` | Cancel before next stage boundary |
+
+---
+
+## 11. Worked Example — job lifecycle
+
+```jsonc
+// POST /workspaces/:id/documents → 202
+{ "job_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "status": "queued", "message": "Document processing has started." }
+// GET /jobs/3fa85f64-… → 200
+{ "data": { "job_id": "3fa85f64-…", "agent_type": "ingestion", "status": "processing", "stage": "grobid_parse", "error": null } }
+```
+
+---
+
+## 12. Acceptance Checklist
+
+- [ ] Every route in §2–§10 implemented with auth + membership checks.
+- [ ] All 202 routes return a pollable job; no synchronous LLM extraction exceeds the 500 ms P95 API budget by blocking.
+- [ ] Schema-invalid AI output is 422-logged and never persisted.
+- [ ] Exports preserve source ids and evidence references.
