@@ -33,3 +33,31 @@ func TestReadyzWithoutDB(t *testing.T) {
 		t.Fatalf("readyz status = %d, want 503 without DB", rec.Code)
 	}
 }
+
+func TestBootCheckRejectsPlaceholderSecret(t *testing.T) {
+	err := bootCheck("CHANGEME_session_secret_min_32_bytes_long_xxxx", "postgres://u:p@h/db?sslmode=disable")
+	if err == nil {
+		t.Fatal("bootCheck = nil, want error for CHANGEME SESSION_SECRET")
+	}
+}
+
+func TestBootCheckRejectsPlaceholderDatabaseURL(t *testing.T) {
+	err := bootCheck("a-very-long-real-session-secret-32bytes!", "postgres://paper2lab:CHANGEME_postgres_password@postgres:5432/paper2lab?sslmode=disable")
+	if err == nil {
+		t.Fatal("bootCheck = nil, want error for CHANGEME inside DATABASE_URL")
+	}
+}
+
+func TestBootCheckRejectsShortSecret(t *testing.T) {
+	for _, secret := range []string{"", "short", "1234567890123456789012345678901"} {
+		if err := bootCheck(secret, "postgres://u:p@h/db?sslmode=disable"); err == nil {
+			t.Fatalf("bootCheck(%q) = nil, want error for short/empty secret", secret)
+		}
+	}
+}
+
+func TestBootCheckAcceptsGoodValues(t *testing.T) {
+	if err := bootCheck("test_session_secret_32bytes_long_xx", "postgres://u:p@h/db?sslmode=disable"); err != nil {
+		t.Fatalf("bootCheck = %v, want nil for good values", err)
+	}
+}

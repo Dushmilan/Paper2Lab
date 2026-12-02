@@ -117,7 +117,9 @@ services:
       AI_INTERNAL_URL: http://ai:8000
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
+      ai:
+        condition: service_healthy
 
 volumes:
   pgdata:

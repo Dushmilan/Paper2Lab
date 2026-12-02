@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -46,9 +47,27 @@ func newRouter(databaseURL string) http.Handler {
 	return r
 }
 
+// bootCheck refuses placeholder secrets and short session secrets before
+// the server starts. DATABASE_URL embeds POSTGRES_PASSWORD, so scanning it
+// for CHANGEME covers the postgres password transitively.
+func bootCheck(sessionSecret, databaseURL string) error {
+	for name, v := range map[string]string{
+		"SESSION_SECRET": sessionSecret,
+		"DATABASE_URL":   databaseURL,
+	} {
+		if strings.Contains(v, "CHANGEME") {
+			return fmt.Errorf("refusing to boot: %s still holds a CHANGEME_* placeholder; copy infrastructure/.env.example to .env and set real values", name)
+		}
+	}
+	if len(sessionSecret) < 32 {
+		return fmt.Errorf("refusing to boot: SESSION_SECRET must be at least 32 bytes")
+	}
+	return nil
+}
+
 func main() {
-	if secret := os.Getenv("SESSION_SECRET"); secret != "" && strings.HasPrefix(secret, "CHANGEME") {
-		log.Fatal("refusing to boot: SESSION_SECRET still holds a CHANGEME_* placeholder; copy infrastructure/.env.example to .env and set real values")
+	if err := bootCheck(os.Getenv("SESSION_SECRET"), os.Getenv("DATABASE_URL")); err != nil {
+		log.Fatal(err)
 	}
 	databaseURL := os.Getenv("DATABASE_URL")
 	srv := &http.Server{Addr: ":8080", Handler: newRouter(databaseURL)}

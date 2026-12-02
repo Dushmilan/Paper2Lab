@@ -56,6 +56,12 @@ jobs:
           docker exec ci-postgres psql -U postgres -d migtest -c "\dt" | grep -q users
           docker rm -f ci-postgres
 
+      - name: API refuses placeholder/short secrets
+        run: |
+          cd services/api
+          if SESSION_SECRET=CHANGEME_x DATABASE_URL=skip go run . 2>&1 | grep -q "refusing to boot: SESSION_SECRET"; then echo "placeholder refused"; else echo "FAIL: placeholder secret booted"; exit 1; fi
+          if SESSION_SECRET=short DATABASE_URL=skip go run . 2>&1 | grep -q "at least 32 bytes"; then echo "short secret refused"; else echo "FAIL: short secret booted"; exit 1; fi
+
       - name: Stack boots + smoke green
         run: |
           cp infrastructure/.env.example .env
