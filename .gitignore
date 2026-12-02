@@ -13,3 +13,6 @@ qdrantdata/
 .DS_Store
 .superpowers/
 /services/api/api
+__pycache__/
+*.pyc
+.pytest_cache/
