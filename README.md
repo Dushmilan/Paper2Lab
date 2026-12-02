@@ -130,6 +130,7 @@ Paper2Lab/
 ```
 
 > Pre-Slice-0, only `docs/`, `PROGRESS.md`, `README.md`, and `.copilot/` exist. The tree above is the target the slices converge on.
+> Slice 0 paths: compose file lives at repo-root `docker-compose.yml`; canonical migration is `services/api/migrations/0001_init.sql` (mounted into postgres); env template is `infrastructure/.env.example`.
 
 ## Documentation
 

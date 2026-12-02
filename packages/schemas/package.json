@@ -1,0 +1,1 @@
+{"name":"@paper2lab/schemas","version":"0.0.0","private":true,"type":"commonjs","main":"index.js","scripts":{"test":"node --test test/"}}

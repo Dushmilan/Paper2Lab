@@ -1,0 +1,14 @@
+node_modules/
+.next/
+out/
+dist/
+build/
+coverage/
+.env
+.env.local
+pgdata/
+miniodata/
+qdrantdata/
+*.log
+.DS_Store
+.superpowers/
