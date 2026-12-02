@@ -1,0 +1,69 @@
+name: slice-0
+
+on:
+  push:
+    branches: ["slice/0-scaffolding", main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.0.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Web install + build
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm --filter web build
+
+      - name: Go vet + test
+        run: |
+          cd services/api
+          go vet ./...
+          go test ./...
+
+      - name: Python tests
+        run: |
+          cd services/ai
+          pip install -r requirements.txt
+          python -m pytest -v
+
+      - name: Migration applies on fresh Postgres 16
+        run: |
+          docker run --rm -d --name ci-postgres -e POSTGRES_PASSWORD=test postgres:16
+          sleep 8
+          docker cp services/api/migrations/0001_init.sql ci-postgres:/tmp/0001_init.sql
+          docker exec ci-postgres psql -U postgres -c "CREATE DATABASE migtest;"
+          docker exec ci-postgres psql -U postgres -d migtest -f /tmp/0001_init.sql
+          docker exec ci-postgres psql -U postgres -d migtest -c "\dt" | grep -q users
+          docker rm -f ci-postgres
+
+      - name: Stack boots + smoke green
+        run: |
+          cp infrastructure/.env.example .env
+          sed -i 's/CHANGEME_groq_api_key/test_groq_key_not_used_slice0/; s/CHANGEME_postgres_password/test_pg_pw_12345/; s/CHANGEME_postgres_password/test_pg_pw_12345/; s/CHANGEME_minio_password_min_8_chars/testminio123/; s/CHANGEME_session_secret_min_32_bytes_long_xxxx/test_session_secret_32bytes_long_xx/' .env
+          docker compose up --build -d
+          sleep 30
+          bash scripts/smoke-slice-0.sh
+          curl -sf localhost:8080/healthz
+          curl -sf localhost:8000/healthz
+          curl -sf localhost:3000 | grep -qi paper2lab
+          docker compose ps

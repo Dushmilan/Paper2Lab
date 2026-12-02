@@ -166,7 +166,7 @@ curl localhost:8080/healthz   # api  → {"status":"ok"}
 curl localhost:8000/healthz   # ai   → {"status":"ok"}
 ```
 
-> **Current status (Dec 2026):** specification phase complete and reviewed. Slices 0–7 are queued — the compose stack, skeletons, and migration land in Slice 0.
+> **Current status (Dec 2026):** Slice 0 is Tested — `docker compose up --build` boots web → api → postgres with green smoke. Slices 1–7 are queued.
 
 ## Configuration
 
