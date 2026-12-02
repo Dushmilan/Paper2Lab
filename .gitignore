@@ -12,3 +12,4 @@ qdrantdata/
 *.log
 .DS_Store
 .superpowers/
+/services/api/api
