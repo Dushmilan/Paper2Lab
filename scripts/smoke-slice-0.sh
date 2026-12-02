@@ -8,3 +8,4 @@ grep -q "CREATE EXTENSION IF NOT EXISTS citext" services/api/migrations/0001_ini
 grep -q "CREATE TABLE users" services/api/migrations/0001_init.sql
 curl -sf localhost:8080/healthz | grep -q '"status":"ok"'
 curl -sf localhost:8000/healthz | grep -q '"status":"ok"'
+curl -sf localhost:3000 | grep -qi "paper2lab"
