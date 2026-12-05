@@ -7,11 +7,16 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"paper2lab/api/auth"
 )
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -20,30 +25,50 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func newRouter(databaseURL string) http.Handler {
+type deps struct {
+	DatabaseURL  string
+	Redis        *redis.Client
+	Users        auth.UserStore
+	Sessions     auth.SessionStore
+	Usage        auth.UsageStore
+	CookieSecure bool
+	SessionTTL   time.Duration
+}
+
+func newRouter(d deps) http.Handler {
 	r := chi.NewRouter()
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	r.Get("/readyz", func(w http.ResponseWriter, req *http.Request) {
-		if databaseURL == "" || databaseURL == "skip" {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "db": false})
-			return
-		}
 		ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
 		defer cancel()
-		conn, err := pgx.Connect(ctx, databaseURL)
+		if d.DatabaseURL == "" || d.DatabaseURL == "skip" {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "db": false, "redis": false})
+			return
+		}
+		conn, err := pgx.Connect(ctx, d.DatabaseURL)
 		if err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "db": false})
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "db": false, "redis": false})
 			return
 		}
 		defer conn.Close(ctx)
 		if err := conn.Ping(ctx); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "db": false})
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "db": false, "redis": false})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "db": true})
+		if d.Redis == nil || d.Redis.Ping(ctx).Err() != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "db": true, "redis": false})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "db": true, "redis": true})
 	})
+
+	authHandler := auth.NewHandler(d.Users, d.Sessions, d.Usage, auth.Options{
+		CookieSecure: d.CookieSecure,
+		SessionTTL:   d.SessionTTL,
+	})
+	r.Mount("/api/v1/auth", authHandler.Routes())
 	return r
 }
 
@@ -65,12 +90,56 @@ func bootCheck(sessionSecret, databaseURL string) error {
 	return nil
 }
 
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(v)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
 func main() {
-	if err := bootCheck(os.Getenv("SESSION_SECRET"), os.Getenv("DATABASE_URL")); err != nil {
+	sessionSecret := os.Getenv("SESSION_SECRET")
+	databaseURL := os.Getenv("DATABASE_URL")
+	if err := bootCheck(sessionSecret, databaseURL); err != nil {
 		log.Fatal(err)
 	}
-	databaseURL := os.Getenv("DATABASE_URL")
-	srv := &http.Server{Addr: ":8080", Handler: newRouter(databaseURL)}
+
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		log.Fatalf("api: connect postgres: %v", err)
+	}
+	defer pool.Close()
+
+	redisURL := os.Getenv("REDIS_URL")
+	if redisURL == "" {
+		redisURL = "redis://127.0.0.1:6379/0"
+	}
+	redisOpts, err := redis.ParseURL(redisURL)
+	if err != nil {
+		log.Fatalf("api: parse REDIS_URL: %v", err)
+	}
+	redisClient := redis.NewClient(redisOpts)
+	defer redisClient.Close()
+
+	store := auth.NewPGStore(pool)
+	srv := &http.Server{
+		Addr: ":8080",
+		Handler: newRouter(deps{
+			DatabaseURL:  databaseURL,
+			Redis:        redisClient,
+			Users:        store,
+			Sessions:     auth.NewRedisSessions(redisClient),
+			Usage:        store,
+			CookieSecure: envBool("COOKIE_SECURE", true),
+			SessionTTL:   auth.DefaultSessionTTL,
+		}),
+	}
 	log.Println("api listening on :8080")
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)

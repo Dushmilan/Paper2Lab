@@ -8,7 +8,7 @@ import (
 )
 
 func TestHealthz(t *testing.T) {
-	r := newRouter("skip")
+	r := newRouter(deps{DatabaseURL: "skip"})
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
@@ -25,7 +25,7 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestReadyzWithoutDB(t *testing.T) {
-	r := newRouter("skip")
+	r := newRouter(deps{DatabaseURL: "skip"})
 	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
