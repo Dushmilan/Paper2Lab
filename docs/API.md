@@ -20,12 +20,33 @@
 
 ## 2. Authentication
 
-| Method | Path | Purpose | Body / Notes |
-|---|---|---|---|
-| POST | `/auth/register` | Register | `{ email, password, display_name }` → creates user + session |
-| POST | `/auth/login` | Login | `{ email, password }` → rotates session |
-| POST | `/auth/logout` | Logout | Destroys Redis session, clears cookie |
-| GET | `/auth/me` | Current user | `{ id, email, display_name }` + daily token usage summary |
+All routes below are under `/api/v1`. Success bodies use
+`{ "data": …, "meta": {} }`; failures use
+`{ "error": { "code", "message", "details" } }`.
+
+| Method | Path | Body | Success | Errors |
+|---|---|---|---|---|
+| POST | `/auth/register` | `{ email, password, display_name }` | `201` user data + session cookie | `409 email_taken`, `422 validation_error` |
+| POST | `/auth/login` | `{ email, password }` | `200` user data + rotated session cookie | `401 invalid_credentials`, `422 validation_error` |
+| POST | `/auth/logout` | — | `204`, session deleted, cookie cleared | `500 internal_error` |
+| GET | `/auth/me` | — | `200 { id, email, display_name, token_usage }` | `401 unauthorized` |
+
+**User data:** `{ "id": "<uuid>", "email": "<normalized email>", "display_name": "<string>" }`.
+
+**Token usage:** `{ "date": "YYYY-MM-DD", "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }` —
+today's UTC total from `agent_runs` for this user; zeros when nothing has run.
+
+**Sessions:** opaque 32-byte id stored server-side as `sess:<id>` → user id in
+Redis with a **7-day absolute TTL** (no sliding refresh). The cookie is
+`p2l_session` with `HttpOnly; Secure; SameSite=Lax; Path=/`. Login and register
+delete any pre-existing session id before issuing a new one (session fixation
+defence). `COOKIE_SECURE=false` is only for local plain-HTTP compose; production
+must keep it `true`.
+
+**Passwords:** Argon2id (64 MiB, t=3, p=2), 12–128 characters, at least one
+letter and one digit. Unknown-email logins still perform one Argon2id verify so
+response timing does not enumerate accounts. Passwords and hashes are never
+logged.
 
 ---
 

@@ -99,7 +99,7 @@ Enforcement:
 
 ## 6. Auth & Security Posture
 
-- **Sessions:** opaque session id in Redis (`sess:<id>` → user id + expiry), cookie `HttpOnly; Secure; SameSite=Lax`. No JWTs, no localStorage tokens.
+- **Sessions:** opaque 32-byte session id in Redis (`sess:<id>` → user id, 7-day absolute TTL), cookie `HttpOnly; Secure; SameSite=Lax`. Login/register rotate the id. No JWTs, no localStorage tokens. `COOKIE_SECURE=false` is local-compose only.
 - **Passwords:** Argon2id (Go `golang.org/x/crypto`), never logged, password recovery via single-use emailed token.
 - **Authorization:** workspace middleware checks `workspace_members` on every workspace-scoped route; integration tests prove non-members get 404s (indistinguishable from missing).
 - **Uploads:** PDF magic-byte check, 50 MB cap, stored to MinIO without execution, scanned pages go through Tesseract in a sandboxed worker with no network.
