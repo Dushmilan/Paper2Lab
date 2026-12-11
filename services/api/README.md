@@ -1,6 +1,6 @@
 # services/api — Go API
 
-`chi` + `pgx` + `go-redis`. Slice 1.1 ships session auth:
+`chi` + `pgx` + `go-redis`. Slice 1 ships session auth:
 
 - `GET /healthz` → `200 {"status":"ok"}` (no DB touch)
 - `GET /readyz` → `200 {"status":"ready","db":true,"redis":true}` when Postgres
@@ -11,7 +11,15 @@
 - `GET /api/v1/auth/me` → `200` current user + today's token usage (`401` anonymous)
 
 Passwords are Argon2id (12–128 chars, one letter and one digit); sessions are
-opaque ids in Redis with a 7-day TTL. See `docs/API.md` §2 for the contract.
+opaque 32-byte ids in Redis with a **7-day absolute TTL** (reads never extend
+it). Cookies are `p2l_session` with `HttpOnly; Secure; SameSite=Lax; Path=/`;
+logout is idempotent and clears the cookie. Failed authentication never sets a
+session cookie. See `docs/API.md` §2 for the contract.
+
+Session lifecycle coverage lives in `auth/session_test.go` and
+`auth/cookie_test.go` (create/read/delete, expiry, default and absolute TTL,
+cookie flags on register/login/logout, secure-off local mode, and failed-auth
+cookie absence), with the API-level expiry path in `auth/integration_test.go`.
 
 Refuses to boot when `SESSION_SECRET` is short or either secret still holds a
 `CHANGEME_*` placeholder. `COOKIE_SECURE` defaults to `true`; compose sets it
