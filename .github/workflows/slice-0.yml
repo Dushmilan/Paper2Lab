@@ -40,7 +40,7 @@ jobs:
           go vet ./...
           go test ./...
 
-      - name: Auth integration tests (Postgres + Redis)
+      - name: Auth + session integration tests (Postgres + Redis)
         run: |
           docker run --rm -d --name ci-auth-pg -p 55432:5432 -e POSTGRES_PASSWORD=test postgres:16
           docker run --rm -d --name ci-auth-redis -p 56379:6379 redis:7
@@ -53,7 +53,7 @@ jobs:
           TEST_REDIS_URL='redis://localhost:56379/0' \
             go test ./... -count=1 -run Integration -v
 
-      - name: Stop auth integration services
+      - name: Stop auth/session integration services
         if: always()
         run: docker rm -f ci-auth-pg ci-auth-redis || true
 
