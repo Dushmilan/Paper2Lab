@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func TestHealthz(t *testing.T) {
@@ -21,6 +24,27 @@ func TestHealthz(t *testing.T) {
 	}
 	if body["status"] != "ok" {
 		t.Fatalf("healthz status = %q, want %q", body["status"], "ok")
+	}
+}
+
+func TestRouterRecoversHandlerPanic(t *testing.T) {
+	r, ok := newRouter(deps{DatabaseURL: "skip"}).(chi.Router)
+	if !ok {
+		t.Fatal("newRouter did not return a chi.Router")
+	}
+	r.Get("/panic", func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/panic", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("panic status = %d, want 500", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "boom") {
+		t.Fatal("panic details leaked to the response")
 	}
 }
 
