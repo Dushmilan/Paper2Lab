@@ -91,18 +91,19 @@ func TestIntegrationSessionCreateReadDeleteLifecycle(t *testing.T) {
 		t.Fatalf("Get = %q, want %q", gotUser, userID)
 	}
 
-	ttlBefore, err := client.TTL(ctx, sessionKeyPrefix+id).Result()
+	ttlBefore, err := client.PTTL(ctx, sessionKeyPrefix+id).Result()
 	if err != nil || ttlBefore <= 0 {
-		t.Fatalf("TTL before read = %v err=%v, want positive", ttlBefore, err)
+		t.Fatalf("PTTL before read = %v err=%v, want positive", ttlBefore, err)
 	}
+	time.Sleep(250 * time.Millisecond)
 	if _, err := sessions.Get(ctx, id); err != nil {
 		t.Fatalf("Get for TTL check: %v", err)
 	}
-	ttlAfter, err := client.TTL(ctx, sessionKeyPrefix+id).Result()
-	if err != nil {
-		t.Fatalf("TTL after read: %v", err)
+	ttlAfter, err := client.PTTL(ctx, sessionKeyPrefix+id).Result()
+	if err != nil || ttlAfter <= 0 {
+		t.Fatalf("PTTL after read = %v err=%v, want positive", ttlAfter, err)
 	}
-	if ttlAfter > ttlBefore+time.Second {
+	if ttlAfter >= ttlBefore {
 		t.Fatalf("Get extended TTL (before=%v after=%v): sessions must be absolute", ttlBefore, ttlAfter)
 	}
 
