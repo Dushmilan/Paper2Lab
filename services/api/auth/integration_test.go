@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -217,6 +218,71 @@ func TestIntegrationAuthFlow(t *testing.T) {
 	resp = integrationRequest(t, client, http.MethodGet, srv.URL+"/me", nil, loginCookie)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("me after logout status = %d, want 401", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestIntegrationSessionExpiryReturnsUnauthorized(t *testing.T) {
+	store, sessions, rdb, pool := integrationEnv(t)
+	ctx := context.Background()
+	h := NewHandler(store, sessions, store, Options{CookieSecure: true, SessionTTL: time.Hour})
+	srv := httptest.NewServer(h.Routes())
+	defer srv.Close()
+	client := srv.Client()
+
+	email := fmt.Sprintf("itest-expiry-%d@example.com", time.Now().UnixNano())
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, email)
+	})
+	password := "integration-horse-9"
+
+	resp := integrationRequest(t, client, http.MethodPost, srv.URL+"/register", map[string]string{
+		"email":        email,
+		"password":     password,
+		"display_name": "Expiry Test",
+	}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register status = %d, want 201", resp.StatusCode)
+	}
+	cookie := integrationCookie(t, resp)
+	_ = resp.Body.Close()
+
+	if err := rdb.PExpire(ctx, sessionKeyPrefix+cookie.Value, time.Millisecond).Err(); err != nil {
+		t.Fatalf("expire session key: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := sessions.Get(ctx, cookie.Value); errors.Is(err, ErrSessionNotFound) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session did not expire")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	resp = integrationRequest(t, client, http.MethodGet, srv.URL+"/me", nil, cookie)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("me with expired session status = %d, want 401", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	resp = integrationRequest(t, client, http.MethodPost, srv.URL+"/login", map[string]string{
+		"email":    email,
+		"password": password,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login after expiry status = %d, want 200", resp.StatusCode)
+	}
+	freshCookie := integrationCookie(t, resp)
+	_ = resp.Body.Close()
+	if freshCookie.Value == cookie.Value {
+		t.Fatal("login after expiry reused the expired session id")
+	}
+
+	resp = integrationRequest(t, client, http.MethodGet, srv.URL+"/me", nil, freshCookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("me with fresh session status = %d, want 200", resp.StatusCode)
 	}
 	_ = resp.Body.Close()
 }

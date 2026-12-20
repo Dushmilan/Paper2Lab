@@ -40,8 +40,10 @@ today's UTC total from `agent_runs` for this user; zeros when nothing has run.
 Redis with a **7-day absolute TTL** (no sliding refresh). The cookie is
 `p2l_session` with `HttpOnly; Secure; SameSite=Lax; Path=/`. Login and register
 delete any pre-existing session id before issuing a new one (session fixation
-defence). `COOKIE_SECURE=false` is only for local plain-HTTP compose; production
-must keep it `true`.
+defence). Logout is idempotent: it always clears the cookie and returns `204`,
+even when the session has already expired. Failed login/register responses
+never set a session cookie. `COOKIE_SECURE=false` is only for local plain-HTTP
+compose; production must keep it `true`.
 
 **Passwords:** Argon2id (64 MiB, t=3, p=2), 12–128 characters, at least one
 letter and one digit. Unknown-email logins still perform one Argon2id verify so
