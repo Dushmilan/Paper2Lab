@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func TestHealthz(t *testing.T) {
-	r := newRouter("skip")
+	r := newRouter(deps{DatabaseURL: "skip"})
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
@@ -24,8 +27,29 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
+func TestRouterRecoversHandlerPanic(t *testing.T) {
+	r, ok := newRouter(deps{DatabaseURL: "skip"}).(chi.Router)
+	if !ok {
+		t.Fatal("newRouter did not return a chi.Router")
+	}
+	r.Get("/panic", func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/panic", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("panic status = %d, want 500", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "boom") {
+		t.Fatal("panic details leaked to the response")
+	}
+}
+
 func TestReadyzWithoutDB(t *testing.T) {
-	r := newRouter("skip")
+	r := newRouter(deps{DatabaseURL: "skip"})
 	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
