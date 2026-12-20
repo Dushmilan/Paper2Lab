@@ -19,19 +19,25 @@ const (
 	defaultSessionCookieName = "p2l_session"
 )
 
-// Options controls cookie and session behaviour.
+// Options controls cookie, session and abuse-protection behaviour.
 type Options struct {
-	SessionTTL   time.Duration
-	CookieSecure bool
-	CookieName   string
+	SessionTTL          time.Duration
+	CookieSecure        bool
+	CookieName          string
+	MaxConcurrentHashes int
+	IPRateLimit         RateLimit
+	EmailRateLimit      RateLimit
 }
 
 // Handler serves /api/v1/auth/*.
 type Handler struct {
-	users    UserStore
-	sessions SessionStore
-	usage    UsageStore
-	opts     Options
+	users         UserStore
+	sessions      SessionStore
+	usage         UsageStore
+	opts          Options
+	passwordSlots chan struct{}
+	ipLimiter     *rateLimiter
+	emailLimiter  *rateLimiter
 }
 
 func NewHandler(users UserStore, sessions SessionStore, usage UsageStore, opts Options) *Handler {
@@ -41,7 +47,20 @@ func NewHandler(users UserStore, sessions SessionStore, usage UsageStore, opts O
 	if opts.CookieName == "" {
 		opts.CookieName = defaultSessionCookieName
 	}
-	return &Handler{users: users, sessions: sessions, usage: usage, opts: opts}
+	if opts.MaxConcurrentHashes <= 0 {
+		opts.MaxConcurrentHashes = DefaultMaxConcurrentHashes
+	}
+	ipLimit := opts.IPRateLimit.normalized(DefaultIPRateLimit)
+	emailLimit := opts.EmailRateLimit.normalized(DefaultEmailRateLimit)
+	return &Handler{
+		users:         users,
+		sessions:      sessions,
+		usage:         usage,
+		opts:          opts,
+		passwordSlots: make(chan struct{}, opts.MaxConcurrentHashes),
+		ipLimiter:     newRateLimiter(ipLimit.Limit, ipLimit.Window, time.Now),
+		emailLimiter:  newRateLimiter(emailLimit.Limit, emailLimit.Window, time.Now),
+	}
 }
 
 // Routes returns the auth sub-router, mounted at /api/v1/auth.
@@ -69,6 +88,9 @@ type meResponse struct {
 
 // Register creates a user and a session. Duplicate emails are a 409.
 func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
+	if !allowRateLimit(w, h.ipLimiter, "ip:"+clientIP(r)) {
+		return
+	}
 	var in registerRequest
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", "request body is invalid", map[string]string{"body": "must be a single valid JSON object"})
@@ -80,8 +102,15 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", "request validation failed", details)
 		return
 	}
+	if !allowRateLimit(w, h.emailLimiter, "email:"+in.Email) {
+		return
+	}
 
-	hash, err := HashPassword(in.Password)
+	hash, err := h.hashPassword(in.Password)
+	if errors.Is(err, errPasswordWorkSaturated) {
+		writePasswordWorkSaturated(w)
+		return
+	}
 	if err != nil {
 		log.Printf("auth: hash password: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not create account", nil)
@@ -102,6 +131,13 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	sessionID, err := h.sessions.Create(r.Context(), user.ID, h.opts.SessionTTL)
 	if err != nil {
 		log.Printf("auth: create session: %v", err)
+		// Roll back the freshly created account so the client can retry
+		// without hitting 409 email_taken for an account it cannot use.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if delErr := h.users.Delete(cleanupCtx, user.ID); delErr != nil {
+			log.Printf("auth: rollback user after session failure: %v", delErr)
+		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not create session", nil)
 		return
 	}
@@ -111,6 +147,9 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 
 // Login verifies credentials and rotates the session id.
 func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
+	if !allowRateLimit(w, h.ipLimiter, "ip:"+clientIP(r)) {
+		return
+	}
 	var in loginRequest
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", "request body is invalid", map[string]string{"body": "must be a single valid JSON object"})
@@ -121,12 +160,18 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", "request validation failed", details)
 		return
 	}
+	if !allowRateLimit(w, h.emailLimiter, "email:"+in.Email) {
+		return
+	}
 
 	user, err := h.users.ByEmail(r.Context(), in.Email)
 	if errors.Is(err, ErrUserNotFound) {
 		// Burn the same Argon2id cost as a real check so timing does not
 		// reveal whether the email exists.
-		VerifyPassword(in.Password, dummyPasswordHash())
+		if _, verifyErr := h.verifyPassword(in.Password, dummyPasswordHash()); errors.Is(verifyErr, errPasswordWorkSaturated) {
+			writePasswordWorkSaturated(w)
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "email or password is incorrect", nil)
 		return
 	}
@@ -135,7 +180,12 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not sign in", nil)
 		return
 	}
-	if !VerifyPassword(in.Password, user.PasswordHash) {
+	ok, verifyErr := h.verifyPassword(in.Password, user.PasswordHash)
+	if errors.Is(verifyErr, errPasswordWorkSaturated) {
+		writePasswordWorkSaturated(w)
+		return
+	}
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "email or password is incorrect", nil)
 		return
 	}
@@ -155,7 +205,6 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 // idempotent: a missing or already-expired session still returns 204.
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 	id := h.sessionID(r)
-	h.clearSessionCookie(w)
 	if id != "" {
 		if err := h.sessions.Delete(r.Context(), id); err != nil {
 			log.Printf("auth: delete session: %v", err)
@@ -163,6 +212,7 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	h.clearSessionCookie(w)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -227,6 +277,41 @@ func (h *Handler) RequireUser(next http.Handler) http.Handler {
 
 func toUserResponse(u User) userResponse {
 	return userResponse{ID: u.ID, Email: u.Email, DisplayName: u.DisplayName}
+}
+
+var errPasswordWorkSaturated = errors.New("auth: password work saturated")
+
+func (h *Handler) acquirePasswordSlot() bool {
+	select {
+	case h.passwordSlots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Handler) releasePasswordSlot() {
+	<-h.passwordSlots
+}
+
+func (h *Handler) hashPassword(password string) (string, error) {
+	if !h.acquirePasswordSlot() {
+		return "", errPasswordWorkSaturated
+	}
+	defer h.releasePasswordSlot()
+	return HashPassword(password)
+}
+
+func (h *Handler) verifyPassword(password, encoded string) (bool, error) {
+	if !h.acquirePasswordSlot() {
+		return false, errPasswordWorkSaturated
+	}
+	defer h.releasePasswordSlot()
+	return VerifyPassword(password, encoded), nil
+}
+
+func writePasswordWorkSaturated(w http.ResponseWriter) {
+	writeRateLimited(w, time.Second, "too many authentication attempts in progress; try again later")
 }
 
 func (h *Handler) sessionID(r *http.Request) string {

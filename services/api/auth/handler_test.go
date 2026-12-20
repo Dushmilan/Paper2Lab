@@ -15,10 +15,11 @@ import (
 )
 
 type fakeUsers struct {
-	mu      sync.Mutex
-	byID    map[string]User
-	byEmail map[string]string
-	err     error
+	mu        sync.Mutex
+	byID      map[string]User
+	byEmail   map[string]string
+	err       error
+	deleteErr error
 }
 
 func newFakeUsers() *fakeUsers {
@@ -72,11 +73,28 @@ func (f *fakeUsers) ByID(_ context.Context, id string) (User, error) {
 	return user, nil
 }
 
+func (f *fakeUsers) Delete(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	user, ok := f.byID[id]
+	if !ok {
+		return nil
+	}
+	delete(f.byID, id)
+	delete(f.byEmail, strings.ToLower(user.Email))
+	return nil
+}
+
 type fakeSessions struct {
-	mu      sync.Mutex
-	data    map[string]string
-	creates int
-	err     error
+	mu        sync.Mutex
+	data      map[string]string
+	creates   int
+	createErr error
+	getErr    error
+	deleteErr error
 }
 
 func newFakeSessions() *fakeSessions {
@@ -86,8 +104,8 @@ func newFakeSessions() *fakeSessions {
 func (f *fakeSessions) Create(_ context.Context, userID string, _ time.Duration) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.err != nil {
-		return "", f.err
+	if f.createErr != nil {
+		return "", f.createErr
 	}
 	f.creates++
 	id := fmt.Sprintf("session-%d", f.creates)
@@ -98,8 +116,8 @@ func (f *fakeSessions) Create(_ context.Context, userID string, _ time.Duration)
 func (f *fakeSessions) Get(_ context.Context, id string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.err != nil {
-		return "", f.err
+	if f.getErr != nil {
+		return "", f.getErr
 	}
 	userID, ok := f.data[id]
 	if !ok {
@@ -111,8 +129,8 @@ func (f *fakeSessions) Get(_ context.Context, id string) (string, error) {
 func (f *fakeSessions) Delete(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.err != nil {
-		return f.err
+	if f.deleteErr != nil {
+		return f.deleteErr
 	}
 	delete(f.data, id)
 	return nil
@@ -138,22 +156,37 @@ func (f *fakeUsage) DailyTokens(_ context.Context, _ string) (TokenUsage, error)
 }
 
 type testServer struct {
-	handler  http.Handler
-	users    *fakeUsers
-	sessions *fakeSessions
-	usage    *fakeUsage
+	handler     http.Handler
+	authHandler *Handler
+	users       *fakeUsers
+	sessions    *fakeSessions
+	usage       *fakeUsage
 }
 
 func newTestServer(t *testing.T) *testServer {
 	t.Helper()
-	users := newFakeUsers()
-	sessions := newFakeSessions()
-	usage := &fakeUsage{usage: TokenUsage{Date: "2026-12-05"}}
-	handler := NewHandler(users, sessions, usage, Options{
+	return newTestServerWithOptions(t, Options{
 		CookieSecure: true,
 		SessionTTL:   time.Hour,
 	})
-	return &testServer{handler: handler.Routes(), users: users, sessions: sessions, usage: usage}
+}
+
+func newTestServerWithOptions(t *testing.T, opts Options) *testServer {
+	t.Helper()
+	users := newFakeUsers()
+	sessions := newFakeSessions()
+	usage := &fakeUsage{usage: TokenUsage{Date: "2026-12-05"}}
+	if opts.SessionTTL <= 0 {
+		opts.SessionTTL = time.Hour
+	}
+	handler := NewHandler(users, sessions, usage, opts)
+	return &testServer{
+		handler:     handler.Routes(),
+		authHandler: handler,
+		users:       users,
+		sessions:    sessions,
+		usage:       usage,
+	}
 }
 
 func (s *testServer) do(t *testing.T, method, path string, body any, cookie *http.Cookie) *httptest.ResponseRecorder {
@@ -489,5 +522,164 @@ func TestInternalErrorsAreNotLeaked(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), "database down") {
 		t.Fatal("internal error text leaked to the client")
+	}
+}
+
+func TestLogoutDeleteFailureDoesNotClearCookie(t *testing.T) {
+	s := newTestServer(t)
+	cookie := s.register(t, "student@example.com")
+	s.sessions.deleteErr = errors.New("redis down")
+
+	rec := s.do(t, http.MethodPost, "/logout", nil, cookie)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, body = %s", rec.Code, rec.Body.String())
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatal("logout returned a clearing cookie despite failing to delete the session")
+	}
+	if !s.sessions.has(cookie.Value) {
+		t.Fatal("session was unexpectedly deleted on error path")
+	}
+
+	s.sessions.deleteErr = nil
+	rec = s.do(t, http.MethodPost, "/logout", nil, cookie)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("retry status = %d, want 204", rec.Code)
+	}
+}
+
+func TestRegisterRollsBackUserWhenSessionCreateFails(t *testing.T) {
+	s := newTestServer(t)
+	s.sessions.createErr = errors.New("redis down")
+	body := validRegisterBody("student@example.com")
+
+	rec := s.do(t, http.MethodPost, "/register", body, nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, body = %s", rec.Code, rec.Body.String())
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatal("register returned a cookie despite failing to create a session")
+	}
+	if _, err := s.users.ByEmail(context.Background(), "student@example.com"); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("orphan user remains after session failure: err = %v", err)
+	}
+
+	s.sessions.createErr = nil
+	rec = s.do(t, http.MethodPost, "/register", body, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("retry status = %d, want 201 after rollback, body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLoginRateLimitedByIP(t *testing.T) {
+	s := newTestServerWithOptions(t, Options{
+		CookieSecure:   true,
+		SessionTTL:     time.Hour,
+		IPRateLimit:    RateLimit{Limit: 1, Window: time.Minute},
+		EmailRateLimit: RateLimit{Limit: 100, Window: time.Minute},
+	})
+	body := map[string]string{"email": "nobody@example.com", "password": "correct-horse-9"}
+
+	if rec := s.do(t, http.MethodPost, "/login", body, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("first login status = %d, want 401", rec.Code)
+	}
+	rec := s.do(t, http.MethodPost, "/login", body, nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second login status = %d, want 429, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := decodeResponse(t, rec).Error.Code; got != "rate_limited" {
+		t.Fatalf("error code = %q, want rate_limited", got)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("429 response is missing Retry-After")
+	}
+}
+
+func TestRegisterRateLimitedByEmail(t *testing.T) {
+	s := newTestServerWithOptions(t, Options{
+		CookieSecure:   true,
+		SessionTTL:     time.Hour,
+		IPRateLimit:    RateLimit{Limit: 100, Window: time.Minute},
+		EmailRateLimit: RateLimit{Limit: 1, Window: time.Minute},
+	})
+	body := validRegisterBody("student@example.com")
+	if rec := s.do(t, http.MethodPost, "/register", body, nil); rec.Code != http.StatusCreated {
+		t.Fatalf("first register status = %d, want 201", rec.Code)
+	}
+	rec := s.do(t, http.MethodPost, "/register", body, nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second register status = %d, want 429, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := decodeResponse(t, rec).Error.Code; got != "rate_limited" {
+		t.Fatalf("error code = %q, want rate_limited", got)
+	}
+	// A different email from the same IP still has budget.
+	rec = s.do(t, http.MethodPost, "/register", validRegisterBody("other@example.com"), nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("other email register status = %d, want 201", rec.Code)
+	}
+}
+
+func TestLoginRateLimitedByEmail(t *testing.T) {
+	s := newTestServerWithOptions(t, Options{
+		CookieSecure:   true,
+		SessionTTL:     time.Hour,
+		IPRateLimit:    RateLimit{Limit: 100, Window: time.Minute},
+		EmailRateLimit: RateLimit{Limit: 2, Window: time.Minute},
+	})
+	s.register(t, "student@example.com")
+
+	// First login attempt uses the second email budget slot.
+	wrong := map[string]string{"email": "student@example.com", "password": "wrong-password-9"}
+	if rec := s.do(t, http.MethodPost, "/login", wrong, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("first login status = %d, want 401", rec.Code)
+	}
+	// Even correct credentials are throttled once the email budget is spent.
+	rec := s.do(t, http.MethodPost, "/login", map[string]string{
+		"email":    "student@example.com",
+		"password": "correct-horse-9",
+	}, nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("limited login status = %d, want 429, body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPasswordWorkConcurrencyBound(t *testing.T) {
+	s := newTestServerWithOptions(t, Options{
+		CookieSecure:        true,
+		SessionTTL:          time.Hour,
+		MaxConcurrentHashes: 1,
+		IPRateLimit:         RateLimit{Limit: 100, Window: time.Minute},
+		EmailRateLimit:      RateLimit{Limit: 100, Window: time.Minute},
+	})
+	s.register(t, "student@example.com")
+
+	s.authHandler.passwordSlots <- struct{}{} // occupy the only hash slot
+	rec := s.do(t, http.MethodPost, "/login", map[string]string{
+		"email":    "student@example.com",
+		"password": "correct-horse-9",
+	}, nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("saturated login status = %d, want 429, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := decodeResponse(t, rec).Error.Code; got != "rate_limited" {
+		t.Fatalf("error code = %q, want rate_limited", got)
+	}
+
+	rec = s.do(t, http.MethodPost, "/register", validRegisterBody("second@example.com"), nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("saturated register status = %d, want 429, body = %s", rec.Code, rec.Body.String())
+	}
+	if _, err := s.users.ByEmail(context.Background(), "second@example.com"); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("saturated register created a user: err = %v", err)
+	}
+
+	<-s.authHandler.passwordSlots
+	rec = s.do(t, http.MethodPost, "/login", map[string]string{
+		"email":    "student@example.com",
+		"password": "correct-horse-9",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login after slot release status = %d, want 200, body = %s", rec.Code, rec.Body.String())
 	}
 }

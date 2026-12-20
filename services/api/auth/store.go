@@ -37,6 +37,7 @@ type UserStore interface {
 	Create(ctx context.Context, email, passwordHash, displayName string) (User, error)
 	ByEmail(ctx context.Context, email string) (User, error)
 	ByID(ctx context.Context, id string) (User, error)
+	Delete(ctx context.Context, id string) error
 }
 
 // UsageStore returns the token usage summary for the current day.
@@ -79,6 +80,14 @@ func (s *PGStore) ByEmail(ctx context.Context, email string) (User, error) {
 func (s *PGStore) ByID(ctx context.Context, id string) (User, error) {
 	const query = `SELECT id::text, email, password_hash, display_name FROM users WHERE id = $1::uuid`
 	return s.scanUser(s.db.QueryRow(ctx, query, id))
+}
+
+func (s *PGStore) Delete(ctx context.Context, id string) error {
+	const query = `DELETE FROM users WHERE id = $1::uuid`
+	if _, err := s.db.Exec(ctx, query, id); err != nil {
+		return fmt.Errorf("auth: delete user: %w", err)
+	}
+	return nil
 }
 
 func (s *PGStore) scanUser(row pgx.Row) (User, error) {

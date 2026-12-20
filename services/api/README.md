@@ -11,7 +11,10 @@
 - `GET /api/v1/auth/me` → `200` current user + today's token usage (`401` anonymous)
 
 Passwords are Argon2id (12–128 chars, one letter and one digit); sessions are
-opaque ids in Redis with a 7-day TTL. See `docs/API.md` §2 for the contract.
+opaque ids in Redis with a 7-day TTL. Register/login are rate-limited per IP
+and per email, and concurrent password hashing is capped (4 slots, ~256 MiB);
+over-limit requests return `429 rate_limited`. See `docs/API.md` §2 for the
+contract.
 
 Refuses to boot when `SESSION_SECRET` is short or either secret still holds a
 `CHANGEME_*` placeholder. `COOKIE_SECURE` defaults to `true`; compose sets it

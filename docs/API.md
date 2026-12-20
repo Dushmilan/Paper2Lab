@@ -26,8 +26,8 @@ All routes below are under `/api/v1`. Success bodies use
 
 | Method | Path | Body | Success | Errors |
 |---|---|---|---|---|
-| POST | `/auth/register` | `{ email, password, display_name }` | `201` user data + session cookie | `409 email_taken`, `422 validation_error` |
-| POST | `/auth/login` | `{ email, password }` | `200` user data + rotated session cookie | `401 invalid_credentials`, `422 validation_error` |
+| POST | `/auth/register` | `{ email, password, display_name }` | `201` user data + session cookie | `409 email_taken`, `422 validation_error`, `429 rate_limited` |
+| POST | `/auth/login` | `{ email, password }` | `200` user data + rotated session cookie | `401 invalid_credentials`, `422 validation_error`, `429 rate_limited` |
 | POST | `/auth/logout` | — | `204`, session deleted, cookie cleared | `500 internal_error` |
 | GET | `/auth/me` | — | `200 { id, email, display_name, token_usage }` | `401 unauthorized` |
 
@@ -47,6 +47,15 @@ must keep it `true`.
 letter and one digit. Unknown-email logins still perform one Argon2id verify so
 response timing does not enumerate accounts. Passwords and hashes are never
 logged.
+
+**Abuse protection:** register and login are rate-limited per client IP (20
+attempts/minute) and per normalized email (10 attempts/15 minutes); over-limit
+requests return `429 { "error": { "code": "rate_limited", … } }` with a
+`Retry-After` header. Argon2id work — including unknown-email dummy verifies —
+is capped at 4 concurrent operations (about 256 MiB of hashing memory);
+saturation returns the same `429 rate_limited` envelope. If session creation
+fails after a new account is inserted, registration rolls the user back before
+returning `500` so the client can retry.
 
 ---
 
